@@ -1,0 +1,109 @@
+name: macOS Intel Release
+
+on:
+  push:
+    branches:
+      - macos-intel
+    paths:
+      - 'macos/**'
+      - 'tailrtc/**'
+      - 'web/**'
+      - 'shared/**'
+      - 'scripts/minify-web.py'
+      - 'scripts/minify_web_assets.py'
+      - '.github/workflows/macos-intel-release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-intel-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+
+jobs:
+  build-and-publish:
+    name: Build and publish macOS x86_64
+    runs-on: macos-15-intel
+    steps:
+      - name: Check out Intel branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select newest stable Xcode
+        run: |
+          BEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)
+          if [[ -n "$BEST" && -d "$BEST/Contents/Developer" ]]; then
+            sudo xcode-select -s "$BEST/Contents/Developer"
+          fi
+          xcodebuild -version
+          swiftc --version
+
+      - name: Install xz and pinned esbuild
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install xz
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned Intel esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER=$("$ESBUILD_BIN" --version)
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+
+      - name: Build TailRemote for Intel
+        run: |
+          ./tailrtc/scripts/build_mbedtls_min.sh
+          ARCH=x86_64 ./macos/build.sh --release
+          BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          ARCHS=$(lipo -archs "$BIN")
+          [[ " $ARCHS " == *" x86_64 "* ]] || { echo "::error::Expected x86_64 binary, got: $ARCHS"; exit 1; }
+          echo "Built architectures: $ARCHS"
+
+      - name: Package Intel app
+        id: package
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Packaging/Info.plist)
+          BUILD_ID="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          BASE="TailRemote-${VERSION}-x86_64"
+          APP="$PWD/macos/.build/TailRemote.app"
+          DIST="$PWD/macos/dist"
+          STAGING="$DIST/.dmg-staging"
+          mkdir -p "$STAGING" "$DIST"
+          rm -rf "$STAGING/TailRemote.app"
+          ditto "$APP" "$STAGING/TailRemote.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "TailRemote" -srcfolder "$STAGING" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$DIST/${BASE}.dmg" >/dev/null
+          rm -rf "$STAGING"
+          ditto -c -k --norsrc --noextattr --keepParent "$APP" "$DIST/${BASE}.zip"
+          cat > "$DIST/README-macOS-Intel.txt" <<EOF
+          TailRemote ${VERSION} for macOS Intel (x86_64)
+
+          This preview build is ad-hoc signed and is not notarized by Apple.
+          It is intended for testing on Intel Macs running macOS 13 or later.
+          Drag TailRemote.app to Applications to install.
+          EOF
+          (cd "$DIST" && shasum -a 256 "${BASE}.dmg" "${BASE}.zip" README-macOS-Intel.txt > SHA256SUMS.txt)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          echo "tag=intel-v${VERSION}-build.${BUILD_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Intel prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.package.outputs.tag }}"
+          VERSION="${{ steps.package.outputs.version }}"
+          BUILD_ID="${{ steps.package.outputs.build_id }}"
+          gh release create "$TAG" \
+            macos/dist/TailRemote-"${VERSION}"-x86_64.dmg \
+            macos/dist/TailRemote-"${VERSION}"-x86_64.zip \
+            macos/dist/README-macOS-Intel.txt \
+            macos/dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "TailRemote ${VERSION} macOS Intel (build ${BUILD_ID})" \
+            --notes "Intel x86_64 preview build from the macos-intel branch. This ad-hoc signed build is not notarized by Apple." \
+            --prerelease
